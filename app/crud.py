@@ -1,28 +1,28 @@
 from datetime import datetime
 
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.models import Category, ReviewHistory
 
 
-def latest_reviews_alias() -> aliased:
-    """Alias holding only the newest ReviewHistory row per review_id."""
-    ranked = select(
-        ReviewHistory,
-        func.row_number()
-        .over(
-            partition_by=ReviewHistory.review_id,
-            order_by=(ReviewHistory.created_at.desc(), ReviewHistory.id.desc()),
+def is_latest(row: aliased) -> ColumnElement[bool]:
+    # True when no newer version exists for the same review_id.
+    newer = aliased(ReviewHistory)
+    return ~exists(
+        select(1).where(
+            newer.review_id == row.review_id,
+            or_(
+                newer.created_at > row.created_at,
+                (newer.created_at == row.created_at) & (newer.id > row.id),
+            ),
         )
-        .label("rn"),
-    ).subquery()
-    latest = select(ranked).where(ranked.c.rn == 1).subquery()
-    return aliased(ReviewHistory, latest)
+    )
 
 
 def get_trends(db: Session, limit: int = 5) -> list[dict]:
-    latest = latest_reviews_alias()
+    latest = aliased(ReviewHistory)
     stmt = (
         select(
             Category.id,
@@ -32,6 +32,7 @@ def get_trends(db: Session, limit: int = 5) -> list[dict]:
             func.count(latest.id).label("total_reviews"),
         )
         .join(latest, latest.category_id == Category.id)
+        .where(is_latest(latest))
         .group_by(Category.id, Category.name, Category.description)
         .order_by(func.avg(latest.stars).desc(), Category.id.asc())
         .limit(limit)
@@ -53,16 +54,14 @@ def reviews_query(
     page_size: int,
     cursor: tuple[datetime, int] | None = None,
 ) -> Select[tuple[ReviewHistory]]:
-    latest = latest_reviews_alias()
-    stmt = select(latest).where(latest.category_id == category_id)
+    row = aliased(ReviewHistory)
+    stmt = select(row).where(row.category_id == category_id, is_latest(row))
     if cursor is not None:
         created_at, row_id = cursor
         stmt = stmt.where(
             or_(
-                latest.created_at < created_at,
-                (latest.created_at == created_at) & (latest.id < row_id),
+                row.created_at < created_at,
+                (row.created_at == created_at) & (row.id < row_id),
             )
         )
-    return stmt.order_by(latest.created_at.desc(), latest.id.desc()).limit(
-        page_size + 1
-    )
+    return stmt.order_by(row.created_at.desc(), row.id.desc()).limit(page_size + 1)

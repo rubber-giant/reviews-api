@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -38,10 +39,16 @@ class ReviewHistory(Base):
     __table_args__ = (
         CheckConstraint("stars BETWEEN 1 AND 10", name="ck_review_history_stars"),
         Index(
-            "ix_review_history_review_latest",
+            "ix_review_history_latest_by_review",
             "review_id",
-            "created_at",
-            "id",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
+        Index(
+            "ix_review_history_category_created",
+            "category_id",
+            text("created_at DESC"),
+            text("id DESC"),
         ),
     )
 

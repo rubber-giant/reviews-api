@@ -1,9 +1,13 @@
+import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.config import get_settings
+from app.crud import reviews_query
 from app.database import Base, SessionLocal, engine
 from app.main import app, get_db
 from app.models import AccessLog, Category, ReviewHistory
@@ -95,6 +99,16 @@ def test_trends_averages_multiple_reviews(client, db, log_calls):
     assert data[0]["total_reviews"] == 2
 
 
+def test_reviews_trailing_slash_has_no_redirect(client, db, log_calls):
+    cats = add_categories(db, ["a"])
+    add_review(db, "r1", cats["a"], stars=5, offset_hours=1,
+               tone="neutral", sentiment="neutral")
+    response = client.get(
+        "/reviews/", params={"category_id": cats["a"]}, follow_redirects=False
+    )
+    assert response.status_code == 200
+
+
 def test_reviews_cursor_pagination_and_ordering(client, db, log_calls):
     cats = add_categories(db, "ab")
     for i in range(20):
@@ -102,11 +116,12 @@ def test_reviews_cursor_pagination_and_ordering(client, db, log_calls):
             db, f"r{i}", cats["a"], stars=5, offset_hours=i,
             tone="neutral", sentiment="neutral",
         )
-    # Older edit of r0 should not appear as a separate item.
-    add_review(db, "r0", cats["a"], stars=1, offset_hours=100)
+    # Later edit of r0 is now the newest item in category "a".
+    add_review(db, "r0", cats["a"], stars=1, offset_hours=100,
+               tone="neutral", sentiment="neutral")
     add_review(db, "other", cats["b"], stars=9, offset_hours=100)
 
-    first = client.get("/reviews", params={"category_id": cats["a"]})
+    first = client.get("/reviews/", params={"category_id": cats["a"]})
     assert first.status_code == 200
     page1 = first.json()
     assert page1["page_size"] == 15
@@ -121,7 +136,7 @@ def test_reviews_cursor_pagination_and_ordering(client, db, log_calls):
     }
 
     second = client.get(
-        "/reviews",
+        "/reviews/",
         params={"category_id": cats["a"], "cursor": page1["next_cursor"]},
     )
     assert second.status_code == 200
@@ -145,8 +160,15 @@ def test_created_at_ties_use_id_tiebreaker(client, db, log_calls):
                    tone="neutral", sentiment="neutral").id
         for i in range(3)
     ]
-    page = client.get("/reviews", params={"category_id": cats["a"]}).json()
+    page = client.get("/reviews/", params={"category_id": cats["a"]}).json()
     assert [item["id"] for item in page["items"]] == sorted(ids, reverse=True)
+
+
+def test_listing_query_uses_category_index_and_anti_join():
+    sql = str(reviews_query(1, 15))
+    assert "NOT (EXISTS" in sql
+    assert "ORDER BY review_history_1.created_at DESC, review_history_1.id DESC" in sql
+    assert "OVER (" not in sql
 
 
 def test_llm_enriches_null_fields_and_persists(client, db, monkeypatch, log_calls):
@@ -163,7 +185,7 @@ def test_llm_enriches_null_fields_and_persists(client, db, monkeypatch, log_call
                         tone="neutral", sentiment="neutral")
     assert filled.id
 
-    data = client.get("/reviews", params={"category_id": cats["a"]}).json()
+    data = client.get("/reviews/", params={"category_id": cats["a"]}).json()
     by_id = {item["id"]: item for item in data["items"]}
     assert by_id[partial.id]["tone"] == "existing"
     assert by_id[partial.id]["sentiment"] == "positive"
@@ -174,15 +196,83 @@ def test_llm_enriches_null_fields_and_persists(client, db, monkeypatch, log_call
     assert saved.tone == "existing"
     assert saved.sentiment == "positive"
 
-    client.get("/reviews", params={"category_id": cats["a"]})
+    client.get("/reviews/", params={"category_id": cats["a"]})
     assert len(calls) == 1
+
+
+def test_llm_called_with_prompt_containing_text_and_stars(client, db, monkeypatch):
+    prompts = []
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            prompts.append(kwargs["messages"][1]["content"])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(
+                    content=json.dumps({"tone": "frustrated", "sentiment": "negative"})
+                ))]
+            )
+
+    monkeypatch.setattr("app.llm.OpenAI", lambda api_key: SimpleNamespace(
+        chat=SimpleNamespace(completions=FakeCompletions())
+    ))
+    cats = add_categories(db, ["a"])
+    row = add_review(db, "r1", cats["a"], stars=2, offset_hours=1, text="Awful app")
+
+    data = client.get("/reviews/", params={"category_id": cats["a"]}).json()
+    assert data["items"][0]["tone"] == "frustrated"
+    assert data["items"][0]["sentiment"] == "negative"
+    assert "Awful app" in prompts[0]
+    assert "Stars: 2" in prompts[0]
+    assert db.get(ReviewHistory, row.id).sentiment == "negative"
+
+
+def test_missing_api_key_returns_503(client, db, monkeypatch, log_calls):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    get_settings.cache_clear()
+    cats = add_categories(db, ["a"])
+    row = add_review(db, "r1", cats["a"], stars=5, offset_hours=1)
+
+    response = client.get("/reviews/", params={"category_id": cats["a"]})
+    assert response.status_code == 503
+    assert "OPENAI_API_KEY" in response.json()["detail"]
+    assert db.get(ReviewHistory, row.id).tone is None
+    get_settings.cache_clear()
+
+
+def test_openai_failure_returns_502_without_fallback(client, db, monkeypatch, log_calls):
+    def broken_openai(api_key):
+        raise RuntimeError("bad key")
+
+    monkeypatch.setattr("app.llm.OpenAI", broken_openai)
+    cats = add_categories(db, ["a"])
+    row = add_review(db, "r1", cats["a"], stars=9, offset_hours=1)
+
+    response = client.get("/reviews/", params={"category_id": cats["a"]})
+    assert response.status_code == 502
+    assert "bad key" in response.json()["detail"]
+    assert db.get(ReviewHistory, row.id).tone is None
+
+
+def test_invalid_llm_values_return_502(client, db, monkeypatch, log_calls):
+    monkeypatch.setattr("app.llm.OpenAI", lambda api_key: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(
+            create=lambda **kwargs: SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content='{"tone": "wild", "sentiment": "meh"}')
+            )])
+        ))
+    ))
+    cats = add_categories(db, ["a"])
+    add_review(db, "r1", cats["a"], stars=5, offset_hours=1)
+
+    response = client.get("/reviews/", params={"category_id": cats["a"]})
+    assert response.status_code == 502
 
 
 def test_invalid_cursor(client, db, log_calls):
     cats = add_categories(db, ["a"])
     add_review(db, "r1", cats["a"], stars=5, offset_hours=1)
     response = client.get(
-        "/reviews", params={"category_id": cats["a"], "cursor": "not-a-cursor"}
+        "/reviews/", params={"category_id": cats["a"], "cursor": "not-a-cursor"}
     )
     assert response.status_code == 400
 

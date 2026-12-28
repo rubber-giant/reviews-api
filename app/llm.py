@@ -1,6 +1,8 @@
 import json
 import logging
 
+from openai import OpenAI
+
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -18,62 +20,45 @@ Stars: {stars}
 Text: {text}"""
 
 
-def _heuristic(text: str | None, stars: int) -> tuple[str, str]:
-    body = (text or "").lower()
-    negative_words = ("awful", "terrible", "worst", "broken", "hate", "useless", "bad")
-    positive_words = ("love", "excellent", "amazing", "great", "best", "perfect")
-
-    if any(word in body for word in negative_words):
-        sentiment = "negative"
-    elif any(word in body for word in positive_words):
-        sentiment = "positive"
-    elif stars >= 7:
-        sentiment = "positive"
-    elif stars <= 4:
-        sentiment = "negative"
-    else:
-        sentiment = "neutral"
-
-    if sentiment == "positive":
-        tone = "enthusiastic" if stars >= 9 else "appreciative"
-    elif sentiment == "negative":
-        tone = "frustrated" if stars <= 3 else "critical"
-    else:
-        tone = "neutral"
-    return tone, sentiment
+class LLMConfigurationError(RuntimeError):
+    pass
 
 
-def _from_openai(text: str | None, stars: int) -> tuple[str, str] | None:
-    from openai import OpenAI
-
-    settings = get_settings()
-    client = OpenAI(api_key=settings.openai_api_key)
-    response = client.chat.completions.create(
-        model=settings.openai_model,
-        temperature=0,
-        response_format={"type": "json_object"},
-        messages=[
-            {
-                "role": "system",
-                "content": "You classify reviews into tone and sentiment. Output JSON only.",
-            },
-            {"role": "user", "content": PROMPT.format(stars=stars, text=text or "")},
-        ],
-    )
-    data = json.loads(response.choices[0].message.content or "{}")
-    tone, sentiment = str(data.get("tone", "")), str(data.get("sentiment", ""))
-    if tone in TONES and sentiment in SENTIMENTS:
-        return tone, sentiment
-    return None
+class LLMInferenceError(RuntimeError):
+    pass
 
 
 def infer_tone_sentiment(text: str | None, stars: int) -> tuple[str, str]:
     settings = get_settings()
-    if settings.openai_api_key:
-        try:
-            result = _from_openai(text, stars)
-            if result is not None:
-                return result
-        except Exception:
-            logger.exception("LLM classification failed; using heuristic fallback")
-    return _heuristic(text, stars)
+    if not settings.openai_api_key:
+        raise LLMConfigurationError(
+            "OPENAI_API_KEY is required to infer tone and sentiment"
+        )
+
+    try:
+        response = OpenAI(api_key=settings.openai_api_key).chat.completions.create(
+            model=settings.openai_model,
+            temperature=0,
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You classify reviews into tone and sentiment. Output JSON only.",
+                },
+                {"role": "user", "content": PROMPT.format(stars=stars, text=text or "")},
+            ],
+        )
+    except Exception as exc:
+        raise LLMInferenceError(f"OpenAI request failed: {exc}") from exc
+
+    try:
+        data = json.loads(response.choices[0].message.content or "{}")
+        tone, sentiment = str(data["tone"]), str(data["sentiment"])
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise LLMInferenceError(f"Invalid LLM response: {exc}") from exc
+
+    if tone not in TONES or sentiment not in SENTIMENTS:
+        raise LLMInferenceError(
+            f"LLM returned unsupported tone={tone!r} sentiment={sentiment!r}"
+        )
+    return tone, sentiment

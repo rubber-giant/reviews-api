@@ -1,4 +1,5 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy import or_, update
@@ -7,13 +8,24 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.crud import get_trends, reviews_query
 from app.database import get_db
-from app.llm import infer_tone_sentiment
+from app.llm import LLMConfigurationError, LLMInferenceError, infer_tone_sentiment
 from app.models import ReviewHistory
 from app.schemas import ReviewOut, ReviewPage, TrendOut, decode_cursor, encode_cursor
 from app.tasks import log_access
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Reviews API")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if not get_settings().openai_api_key:
+        logger.error(
+            "OPENAI_API_KEY is not set; /reviews/ returns 503 when tone or sentiment is null"
+        )
+    yield
+
+
+app = FastAPI(title="Reviews API", lifespan=lifespan)
 
 
 def dispatch_access_log(message: str) -> None:
@@ -31,7 +43,7 @@ def get_review_trends(db: Session = Depends(get_db)) -> list[dict]:
     return result
 
 
-@app.get("/reviews", response_model=ReviewPage)
+@app.get("/reviews/", response_model=ReviewPage)
 def get_reviews(
     category_id: int = Query(..., gt=0),
     cursor: str | None = None,
@@ -52,7 +64,12 @@ def get_reviews(
     enriched = False
     for row in page:
         if row.tone is None or row.sentiment is None:
-            tone, sentiment = infer_tone_sentiment(row.text, row.stars)
+            try:
+                tone, sentiment = infer_tone_sentiment(row.text, row.stars)
+            except LLMConfigurationError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except LLMInferenceError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
             row.tone = row.tone or tone
             row.sentiment = row.sentiment or sentiment
             db.execute(
