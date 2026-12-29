@@ -10,22 +10,22 @@ FastAPI + SQLAlchemy/Alembic + Celery (Redis) implementation of the review trend
 - `app/llm.py` — OpenAI tone/sentiment inference; fails loudly on missing config or invalid responses
 - `app/celery_app.py`, `app/tasks.py` — Redis-backed Celery app and fire-and-forget access logger
 - `alembic/` — initial schema migration
-- `tests/test_api.py` — API, pagination, LLM enrichment, and task tests
+- `scripts/run.py` — prompts for `OPENAI_API_KEY`, writes `.env`, starts API + worker
+- `tests/` — API, pagination, LLM enrichment, task, and launcher tests
 
 ## Run locally
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
 
 docker compose up -d          # Postgres + Redis
 alembic upgrade head
 python scripts/seed.py        # optional sample data
-
-celery -A app.celery_app:celery_app worker --loglevel=info
-uvicorn app.main:app --reload
+python scripts/run.py         # prompts for OpenAI key, saves .env, starts API + worker
 ```
+
+`scripts/run.py` creates `.env` from `.env.example` if needed, asks for `OPENAI_API_KEY` (hidden input) when it is blank, saves it directly to `.env`, and launches both uvicorn and the Celery worker. On later runs it reuses the saved key without prompting.
 
 API docs: `http://localhost:8000/docs`
 
